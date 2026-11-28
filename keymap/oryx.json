@@ -1,0 +1,13 @@
+{
+  "layout": "x60G0",
+  "title": "Marcus",
+  "revision": "y70no",
+  "revisionTitle": "Keyboard layout edited.",
+  "createdAt": "2024-11-11 05:10:14 UTC",
+  "qmkVersion": "24.0",
+  "layers": [
+    "Linux",
+    "macOS",
+    "Mouse"
+  ]
+}
