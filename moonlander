@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""moonlander: keep a ZSA Moonlander layout as QMK source, build it locally and flash it."""
+
+import argparse
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.request
+import zipfile
+from pathlib import Path
+
+REPO = Path(os.environ.get("MOONLANDER_REPO", Path(__file__).resolve().parent))
+KEYMAP = REPO / "keymap"
+META = KEYMAP / "oryx.json"
+WORK = Path(os.environ.get("MOONLANDER_WORK", "/mnt/nvme8tb/moonlander"))
+FIRMWARE = WORK / "moonlander.bin"
+ORYX_GRAPHQL = "https://oryx.zsa.io/graphql"
+QMK_REPO = "https://github.com/zsa/qmk_firmware"
+ZSA_VENDOR = "3297"
+KEYMAP_NAME = "marcus"
+
+
+def fail(message: str) -> None:
+    """Print an error to stderr and exit non-zero."""
+    print(f"moonlander: {message}", file=sys.stderr)
+    sys.exit(1)
+
+
+def oryx_revision(layout: str, revision: str, geometry: str = "moonlander") -> dict:
+    """Fetch one layout revision's metadata from Oryx's public GraphQL API."""
+    query = (
+        "query($h:String!,$g:String,$r:String!){layout(hashId:$h,geometry:$g,revisionId:$r)"
+        "{title hashId revision{hashId title createdAt qmkVersion zipUrl md5 layers{title position}}}}"
+    )
+    body = json.dumps({"query": query, "variables": {"h": layout, "g": geometry, "r": revision}}).encode()
+    request = urllib.request.Request(ORYX_GRAPHQL, body, {"Content-Type": "application/json"})
+    with urllib.request.urlopen(request, timeout=30) as response:
+        data = json.load(response)
+    found = (data.get("data") or {}).get("layout")
+    if not found or not found.get("revision"):
+        fail(f"Oryx has no layout {layout} revision {revision}: {data.get('errors')}")
+    return found
+
+
+def connected_keyboard() -> dict | None:
+    """Return product and Oryx serial of the plugged-in ZSA keyboard, read from sysfs."""
+    for device in Path("/sys/bus/usb/devices").glob("*"):
+        vendor = device / "idVendor"
+        if vendor.exists() and vendor.read_text().strip() == ZSA_VENDOR:
+            serial = (device / "serial").read_text().strip() if (device / "serial").exists() else ""
+            product = (device / "product").read_text().strip() if (device / "product").exists() else ""
+            layout, _, revision = serial.partition("/")
+            return {"product": product, "serial": serial, "layout": layout, "revision": revision}
+    return None
+
+
+def local_meta() -> dict:
+    """Read the Oryx origin recorded for the keymap in the repo."""
+    if not META.exists():
+        fail(f"{META} missing; run `moonlander pull` first")
+    return json.loads(META.read_text())
+
+
+def firmware_branch(meta: dict) -> str:
+    """Map the layout's QMK version (e.g. 24.0) to ZSA's fork branch (firmware24)."""
+    return f"firmware{str(meta['qmkVersion']).split('.')[0]}"
+
+
+def cmd_status(args: argparse.Namespace) -> None:
+    keyboard = connected_keyboard()
+    meta = json.loads(META.read_text()) if META.exists() else None
+    latest = None
+    layout = (meta or {}).get("layout") or (keyboard or {}).get("layout")
+    if layout:
+        found = oryx_revision(layout, "latest")
+        latest = {"revision": found["revision"]["hashId"], "createdAt": found["revision"]["createdAt"]}
+    dirty = subprocess.run(["git", "-C", str(REPO), "status", "--porcelain", "--", "keymap"],
+                           capture_output=True, text=True).stdout.strip()
+    report = {
+        "keyboard": keyboard,
+        "repo": {"oryx": meta, "uncommitted_keymap_changes": bool(dirty)},
+        "oryx_latest": latest,
+        "firmware": str(FIRMWARE) if FIRMWARE.exists() else None,
+    }
+    print(json.dumps(report, indent=2))
+
+
+def cmd_pull(args: argparse.Namespace) -> None:
+    keyboard = connected_keyboard() or {}
+    layout = args.layout or (json.loads(META.read_text())["layout"] if META.exists() else keyboard.get("layout"))
+    if not layout:
+        fail("no layout id: pass --layout or plug in a keyboard running Oryx firmware")
+    found = oryx_revision(layout, args.revision)
+    revision = found["revision"]
+    with urllib.request.urlopen(revision["zipUrl"], timeout=60) as response:
+        archive = zipfile.ZipFile(io.BytesIO(response.read()))
+    sources = [n for n in archive.namelist() if re.match(r"[^/]+_source/[^/]+$", n)]
+    if not sources:
+        fail("Oryx zip has no *_source folder")
+    KEYMAP.mkdir(parents=True, exist_ok=True)
+    for existing in KEYMAP.iterdir():
+        if existing.name != "oryx.json":
+            existing.unlink()
+    for name in sources:
+        (KEYMAP / Path(name).name).write_bytes(archive.read(name))
+    meta = {
+        "layout": found["hashId"],
+        "title": found["title"],
+        "revision": revision["hashId"],
+        "revisionTitle": revision["title"],
+        "createdAt": revision["createdAt"],
+        "qmkVersion": revision["qmkVersion"],
+        "layers": [layer["title"] for layer in sorted(revision["layers"], key=lambda l: l["position"])],
+    }
+    META.write_text(json.dumps(meta, indent=2) + "\n")
+    print(json.dumps({"pulled": meta, "files": sorted(p.name for p in KEYMAP.iterdir())}, indent=2))
+
+
+def ensure_fork(branch: str) -> Path:
+    """Shallow-clone ZSA's QMK fork at the branch the layout was generated for."""
+    fork = WORK / f"qmk-{branch}"
+    if not (fork / "Makefile").exists():
+        WORK.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "clone", "-q", "--depth", "1", "-b", branch, "--recurse-submodules",
+                        "--shallow-submodules", QMK_REPO, str(fork)], check=True)
+    return fork
+
+
+def ensure_image(branch: str, fork: Path) -> str:
+    """Build the Debian bookworm toolchain image (Oryx's own gcc 12.2) with the fork's Python deps."""
+    tag = f"moonlander-qmk:{branch}"
+    present = subprocess.run(["docker", "image", "inspect", tag], capture_output=True).returncode == 0
+    if not present:
+        with tempfile.TemporaryDirectory() as context:
+            shutil.copy(REPO / "docker" / "Dockerfile", context)
+            shutil.copy(fork / "requirements.txt", context)
+            subprocess.run(["docker", "build", "-q", "-t", tag, context], check=True, stdout=subprocess.DEVNULL)
+    return tag
+
+
+def cmd_build(args: argparse.Namespace) -> None:
+    meta = local_meta()
+    branch = firmware_branch(meta)
+    fork = ensure_fork(branch)
+    image = ensure_image(branch, fork)
+    target = f"/qmk_firmware/keyboards/zsa/moonlander/keymaps/{KEYMAP_NAME}"
+    result = subprocess.run(
+        ["docker", "run", "--rm", "-u", f"{os.getuid()}:{os.getgid()}", "-e", "HOME=/tmp",
+         "-v", f"{fork}:/qmk_firmware", "-v", f"{KEYMAP}:{target}:ro", "-w", "/qmk_firmware",
+         image, "make", f"zsa/moonlander:{KEYMAP_NAME}"],
+        capture_output=True, text=True)
+    built = fork / f"zsa_moonlander_{KEYMAP_NAME}.bin"
+    shutil.rmtree(fork / ".build", ignore_errors=True)
+    if result.returncode != 0 or not built.exists():
+        output = result.stdout + result.stderr
+        errors = [line for line in output.splitlines() if "error" in line.lower() or "warning" in line.lower()]
+        print("\n".join(errors[-40:]) or output[-4000:], file=sys.stderr)
+        built.unlink(missing_ok=True)
+        fail("build failed")
+    shutil.move(str(built), FIRMWARE)
+    print(json.dumps({"firmware": str(FIRMWARE), "bytes": FIRMWARE.stat().st_size, "branch": branch}, indent=2))
+
+
+def cmd_flash(args: argparse.Namespace) -> None:
+    zapp = shutil.which("zapp") or str(Path.home() / ".cargo/bin/zapp")
+    if not Path(zapp).exists():
+        fail("zapp not installed: cargo install --git https://github.com/zsa/zapp zapp")
+    firmware = Path(args.firmware) if args.firmware else FIRMWARE
+    if not firmware.exists():
+        fail(f"{firmware} missing; run `moonlander build` first")
+    print("Waiting for the bootloader: press QK_BOOT (hold the layer-2 key, top-right key on the right half) "
+          "or the reset pinhole.", file=sys.stderr)
+    sys.exit(subprocess.run([zapp, "flash", str(firmware)]).returncode)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(prog="moonlander", description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("status", help="keyboard serial, repo origin and Oryx's latest revision as JSON").set_defaults(run=cmd_status)
+    pull = sub.add_parser("pull", help="replace keymap/ with an Oryx revision's QMK source")
+    pull.add_argument("--layout", help="Oryx layout id (default: repo's, then the keyboard's)")
+    pull.add_argument("--revision", default="latest", help="Oryx revision id (default: latest)")
+    pull.set_defaults(run=cmd_pull)
+    sub.add_parser("build", help=f"compile keymap/ in Docker to {FIRMWARE}").set_defaults(run=cmd_build)
+    flash = sub.add_parser("flash", help="flash the built firmware with zapp")
+    flash.add_argument("firmware", nargs="?", help=f"firmware .bin (default: {FIRMWARE})")
+    flash.set_defaults(run=cmd_flash)
+    args = parser.parse_args()
+    args.run(args)
+
+
+if __name__ == "__main__":
+    main()
