@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """moonlander: keep a ZSA Moonlander layout as QMK source, build it locally and flash it."""
 
+__version__ = "0.1.0-alpha.1"
+
 import argparse
 import io
 import json
@@ -17,12 +19,11 @@ from pathlib import Path
 REPO = Path(os.environ.get("MOONLANDER_REPO", Path(__file__).resolve().parent))
 KEYMAP = REPO / "keymap"
 META = KEYMAP / "oryx.json"
-WORK = Path(os.environ.get("MOONLANDER_WORK", "/mnt/nvme8tb/moonlander"))
+WORK = Path(os.environ.get("MOONLANDER_WORK", Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "moonlander"))
 FIRMWARE = WORK / "moonlander.bin"
 ORYX_GRAPHQL = "https://oryx.zsa.io/graphql"
 QMK_REPO = "https://github.com/zsa/qmk_firmware"
-ZSA_VENDOR = "3297"
-KEYMAP_NAME = "marcus"
+KEYMAP_NAME = "local"
 
 
 def fail(message: str) -> None:
@@ -47,15 +48,24 @@ def oryx_revision(layout: str, revision: str, geometry: str = "moonlander") -> d
     return found
 
 
+def zapp_binary() -> str | None:
+    """Locate zapp on PATH or in cargo's bin directory."""
+    found = shutil.which("zapp") or str(Path.home() / ".cargo/bin/zapp")
+    return found if Path(found).exists() else None
+
+
 def connected_keyboard() -> dict | None:
-    """Return product and Oryx serial of the plugged-in ZSA keyboard, read from sysfs."""
-    for device in Path("/sys/bus/usb/devices").glob("*"):
-        vendor = device / "idVendor"
-        if vendor.exists() and vendor.read_text().strip() == ZSA_VENDOR:
-            serial = (device / "serial").read_text().strip() if (device / "serial").exists() else ""
-            product = (device / "product").read_text().strip() if (device / "product").exists() else ""
+    """Return the plugged-in Moonlander and its Oryx serial (layout/revision) as `zapp devices` reports it."""
+    zapp = zapp_binary()
+    if not zapp:
+        return None
+    listing = subprocess.run([zapp, "devices"], capture_output=True, text=True).stdout
+    for line in listing.splitlines():
+        match = re.match(r"\s*(Moonlander[^\u00b7]*?)\s*\u00b7\s*(\S+)", line)
+        if match:
+            serial = match.group(2)
             layout, _, revision = serial.partition("/")
-            return {"product": product, "serial": serial, "layout": layout, "revision": revision}
+            return {"product": match.group(1), "serial": serial, "layout": layout, "revision": revision}
     return None
 
 
@@ -167,19 +177,19 @@ def cmd_build(args: argparse.Namespace) -> None:
 
 
 def cmd_flash(args: argparse.Namespace) -> None:
-    zapp = shutil.which("zapp") or str(Path.home() / ".cargo/bin/zapp")
-    if not Path(zapp).exists():
+    zapp = zapp_binary()
+    if not zapp:
         fail("zapp not installed: cargo install --git https://github.com/zsa/zapp zapp")
     firmware = Path(args.firmware) if args.firmware else FIRMWARE
     if not firmware.exists():
         fail(f"{firmware} missing; run `moonlander build` first")
-    print("Waiting for the bootloader: press QK_BOOT (hold the layer-2 key, top-right key on the right half) "
-          "or the reset pinhole.", file=sys.stderr)
+    print("Waiting for the bootloader: press your QK_BOOT key or the reset pinhole.", file=sys.stderr)
     sys.exit(subprocess.run([zapp, "flash", str(firmware)]).returncode)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(prog="moonlander", description=__doc__)
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("status", help="keyboard serial, repo origin and Oryx's latest revision as JSON").set_defaults(run=cmd_status)
     pull = sub.add_parser("pull", help="replace keymap/ with an Oryx revision's QMK source")
