@@ -4,8 +4,13 @@
 #define MOON_LED_LEVEL LED_LEVEL
 #define ML_SAFE_RANGE SAFE_RANGE
 
+#define BATON_PASS_TO_MAC     0x40
+#define BATON_PASS_TO_DESKTOP 0x41
+
 enum custom_keycodes {
   RGB_SLD = ML_SAFE_RANGE,
+  BP_MAC,
+  BP_DESKTOP,
 };
 
 
@@ -16,7 +21,7 @@ enum tap_dance_codes {
 };
 const uint16_t PROGMEM keymaps[][MATRIX_ROWS][MATRIX_COLS] = {
   [0] = LAYOUT_moonlander(
-    TD(DANCE_0),    KC_1,           KC_2,           KC_3,           KC_4,           KC_5,           KC_LEFT,                                        KC_RIGHT,       KC_6,           KC_7,           KC_8,           KC_9,           KC_0,           KC_EQUAL,       
+    TD(DANCE_0),    KC_1,           KC_2,           KC_3,           KC_4,           KC_5,           BP_MAC,                                         BP_DESKTOP,     KC_6,           KC_7,           KC_8,           KC_9,           KC_0,           KC_EQUAL,       
     KC_TAB,         KC_Q,           KC_W,           KC_E,           KC_R,           KC_T,           KC_DELETE,                                      KC_BSLS,        KC_Y,           KC_U,           KC_I,           KC_O,           KC_P,           KC_MINUS,       
     KC_ESCAPE,      KC_A,           KC_S,           KC_D,           KC_F,           KC_G,           TD(DANCE_1),                                                                    RGB_TOG,        KC_H,           KC_J,           KC_K,           KC_L,           KC_SCLN,        KC_QUOTE,       
     KC_LEFT_SHIFT,  KC_Z,           KC_X,           KC_C,           KC_V,           KC_B,                                           KC_N,           KC_M,           KC_COMMA,       KC_DOT,         KC_SLASH,       KC_RIGHT_SHIFT, 
@@ -42,6 +47,15 @@ const uint16_t PROGMEM keymaps[][MATRIX_ROWS][MATRIX_COLS] = {
 };
 
 
+/// Asks baton-pass on the host, over the raw HID interface it holds open, to carry the input to the
+/// Mac (`BATON_PASS_TO_MAC`) or bring it back (`BATON_PASS_TO_DESKTOP`).
+static void baton_pass_request(uint8_t request) {
+  uint8_t report[RAW_EPSIZE] = {0};
+  report[0] = request;
+  raw_hid_send(report, RAW_EPSIZE);
+}
+
+
 bool process_record_user(uint16_t keycode, keyrecord_t *record) {
   switch (keycode) {
 
@@ -51,6 +65,26 @@ bool process_record_user(uint16_t keycode, keyrecord_t *record) {
         }
         if (record->event.pressed) {
             rgblight_mode(1);
+        }
+        return false;
+
+    case BP_MAC:
+        if (record->event.pressed) {
+            if (rawhid_state.paired) {
+                baton_pass_request(BATON_PASS_TO_MAC);
+            } else {
+                tap_code16(KC_LEFT);
+            }
+        }
+        return false;
+
+    case BP_DESKTOP:
+        if (record->event.pressed) {
+            if (rawhid_state.paired) {
+                baton_pass_request(BATON_PASS_TO_DESKTOP);
+            } else {
+                tap_code16(KC_RIGHT);
+            }
         }
         return false;
   }
