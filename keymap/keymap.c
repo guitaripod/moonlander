@@ -56,7 +56,86 @@ static void baton_pass_request(uint8_t request) {
 }
 
 
+static uint16_t fn_chord_key = KC_NO;
+static uint16_t fn_chord_sent = KC_NO;
+static uint8_t fn_chord_mods = 0;
+
+/// The F key a number-row key stands in for while Ctrl and Shift are held, or KC_NO.
+static uint16_t fn_chord_target(uint16_t keycode) {
+  switch (keycode) {
+    case KC_1: return KC_F1;
+    case KC_2: return KC_F2;
+    case KC_3: return KC_F3;
+    case KC_4: return KC_F4;
+    case KC_5: return KC_F5;
+    case KC_6: return KC_F6;
+    case KC_7: return KC_F7;
+    case KC_8: return KC_F8;
+    case KC_9: return KC_F9;
+    case KC_0: return KC_F10;
+    case KC_EQUAL: return KC_F11;
+    case KC_MINUS: return KC_F12;
+  }
+  return KC_NO;
+}
+
+/// True for the modifiers the F chord takes over, so their press and release can be kept from the
+/// host while the F key is down.
+static bool fn_chord_modifier(uint16_t keycode) {
+  return keycode == KC_LEFT_CTRL || keycode == KC_RIGHT_CTRL || keycode == KC_LEFT_SHIFT || keycode == KC_RIGHT_SHIFT;
+}
+
+/// Gives the Moonlander the F row it does not have: Ctrl and Shift held with a number-row key send
+/// F1 to F12. Ctrl and Shift stay out of the host's reports for as long as the F key is down, and
+/// only those still held are put back afterwards, so a modifier released mid-chord cannot stick.
+/// Alt and GUI still ride along, so Alt+F4 is Alt with the chord.
+static bool fn_chord_handle(uint16_t keycode, keyrecord_t *record) {
+  if (fn_chord_key != KC_NO) {
+    if (keycode == fn_chord_key) {
+      if (!record->event.pressed) {
+        unregister_code16(fn_chord_sent);
+        set_mods(get_mods() | fn_chord_mods);
+        fn_chord_key = KC_NO;
+        fn_chord_sent = KC_NO;
+        fn_chord_mods = 0;
+      }
+      return true;
+    }
+    if (fn_chord_modifier(keycode)) {
+      if (record->event.pressed) {
+        fn_chord_mods |= MOD_BIT(keycode);
+      } else {
+        fn_chord_mods &= ~MOD_BIT(keycode);
+      }
+      return true;
+    }
+    return false;
+  }
+
+  if (!record->event.pressed) {
+    return false;
+  }
+  uint8_t mods = get_mods();
+  if (!(mods & MOD_MASK_CTRL) || !(mods & MOD_MASK_SHIFT)) {
+    return false;
+  }
+  uint16_t target = fn_chord_target(keycode);
+  if (target == KC_NO) {
+    return false;
+  }
+  fn_chord_key = keycode;
+  fn_chord_sent = target;
+  fn_chord_mods = mods & (MOD_MASK_CTRL | MOD_MASK_SHIFT);
+  del_mods(fn_chord_mods);
+  register_code16(target);
+  return true;
+}
+
+
 bool process_record_user(uint16_t keycode, keyrecord_t *record) {
+  if (fn_chord_handle(keycode, record)) {
+    return false;
+  }
   switch (keycode) {
 
     case RGB_SLD:
