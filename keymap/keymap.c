@@ -4,8 +4,8 @@
 #define MOON_LED_LEVEL LED_LEVEL
 #define ML_SAFE_RANGE SAFE_RANGE
 
-#define BATON_PASS_TO_MAC     0x40
-#define BATON_PASS_TO_DESKTOP 0x41
+#define BATON_PASS_FLIP 0x40
+#define BATON_PASS_BACK 0x41
 
 enum custom_keycodes {
   RGB_SLD = ML_SAFE_RANGE,
@@ -47,8 +47,8 @@ const uint16_t PROGMEM keymaps[][MATRIX_ROWS][MATRIX_COLS] = {
 };
 
 
-/// Asks baton-pass on the host, over the raw HID interface it holds open, to carry the input to the
-/// Mac (`BATON_PASS_TO_MAC`) or bring it back (`BATON_PASS_TO_DESKTOP`).
+/// Asks baton-pass on the host, over the raw HID interface it holds open, to flip the input to the
+/// other machine (`BATON_PASS_FLIP`) or only bring it back (`BATON_PASS_BACK`).
 static void baton_pass_request(uint8_t request) {
   uint8_t report[RAW_EPSIZE] = {0};
   report[0] = request;
@@ -71,7 +71,7 @@ bool process_record_user(uint16_t keycode, keyrecord_t *record) {
     case BP_MAC:
         if (record->event.pressed) {
             if (rawhid_state.paired) {
-                baton_pass_request(BATON_PASS_TO_MAC);
+                baton_pass_request(BATON_PASS_FLIP);
             } else {
                 tap_code16(KC_LEFT);
             }
@@ -81,7 +81,7 @@ bool process_record_user(uint16_t keycode, keyrecord_t *record) {
     case BP_DESKTOP:
         if (record->event.pressed) {
             if (rawhid_state.paired) {
-                baton_pass_request(BATON_PASS_TO_DESKTOP);
+                baton_pass_request(BATON_PASS_BACK);
             } else {
                 tap_code16(KC_RIGHT);
             }
